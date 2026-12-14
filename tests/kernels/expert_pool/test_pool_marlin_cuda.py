@@ -281,3 +281,204 @@ def test_prefill_staging_reuses_buffers_across_layers_and_steps(dist_env):  # no
         assert torch.equal(got, want)
     check_global_tables(pool.tables)
     assert int(pool.tables.error[0]) == 0
+
+
+def test_pipelined_decode_replays_hits_promotions_and_staging():
+    """A captured consumer must see all three fields at each projection fence."""
+    from vllm.model_executor.layers.fused_moe.expert_pool.decode_pipeline import (
+        DecodePipeline,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_pool.layer_planner import (
+        layer_step,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_pool.pool import GlobalPool
+    from vllm.model_executor.layers.fused_moe.expert_pool.row_transfer import (
+        RowTransfer,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
+        allocate_step_buffers,
+    )
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    device = torch.device("cuda", 0)
+    words = (393216, 196608, 49152, 24576, 1, 1)
+    source = {
+        name: torch.arange(i, i + 128 * n, dtype=torch.int32, pin_memory=True).reshape(
+            128, n
+        )
+        for i, (name, n) in enumerate(zip(TENSORS, words))
+    }
+    host = {k: get_accelerator_view_from_cpu_tensor(v) for k, v in source.items()}
+    pool = GlobalPool(device, source, [64, 64], staging=64)
+    transfer = RowTransfer(host, pool.bank)
+    pipeline = DecodePipeline(device)
+    pipeline.check_layout(transfer)
+    plan = allocate_step_buffers(device, 128, 512, pair_capacity=128)
+    ids = torch.arange(96, 104, device=device, dtype=torch.int32).repeat(8, 1)
+    for name in TENSORS:
+        pool.bank[name][64:128].copy_(source[name][:64])
+
+    def run():
+        layer_step(pool.tables, 1, ids, plan, "layer-frequency", pipeline.blocks)
+        pipeline.enqueue(transfer, plan)
+        row = plan.routes[:8]
+        pipeline.wait_gate_up()
+        up = [t.index_select(0, row) for t in transfer.bank[::2]]
+        pipeline.wait_down()
+        down = [t.index_select(0, row) for t in transfer.bank[1::2]]
+        return tuple(v for pair in zip(up, down) for v in pair)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = run()
+    for gate, start, copies in [(False, 96, 8), (True, 80, 8), (True, 80, 0)]:
+        set_gate(pool.tables, gate)
+        ids.copy_(torch.arange(start, start + 8, device=device).expand_as(ids))
+        graph.replay()
+        assert plan.gather_count.item() == copies
+        assert plan.promoted_count.item() == (copies if gate else 0)
+        for field, name in zip(actual, TENSORS):
+            assert torch.equal(field.cpu(), source[name][start : start + 8])
+        check_global_tables(pool.tables)
+
+
+def test_decode_blocks_cover_only_valid_routes_in_logical_expert_order():
+    """Duplicate IDs can span multiple blocks. Padding cannot alias a real lane."""
+    from vllm.model_executor.layers.fused_moe.expert_pool.decode_pipeline import (
+        DecodePipeline,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_pool.layer_planner import (
+        layer_step,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
+        allocate_global_tables,
+        allocate_step_buffers,
+    )
+
+    device = torch.device("cuda", 0)
+    tables = allocate_global_tables(device, 128, [64, 64], 128)
+    plan = allocate_step_buffers(device, 128, 512, pair_capacity=128)
+    blocks = DecodePipeline(device).blocks
+    ordered, rows, total, _ = blocks
+    for lanes in (
+        list(range(64, 128)),
+        [97, 3, -1, 97, 65, 97, -1, 42] * 7,
+        [-1] * 8,
+    ):
+        ids = torch.tensor(lanes, device=device, dtype=torch.int64)
+        layer_step(tables, 1, ids, plan, "layer-frequency", blocks)
+        tokens = int(total.item())
+        assert tokens % 8 == 0
+        slots = ordered[:tokens].view(-1, 8)
+        live = slots != ids.numel()
+        assert torch.equal(slots[live].sort().values, torch.where(ids >= 0)[0])
+        assert torch.all(live[:, 0])
+        logical = ids[slots[:, 0]]
+        assert torch.all(logical[1:] >= logical[:-1])
+        assert torch.equal(rows[: tokens // 8], plan.step_map[logical])
+        assert torch.equal(ids[slots[live]], logical[:, None].expand_as(slots)[live])
+
+
+def test_split_blocks_keep_lane_positions_and_exclude_pending_bank_rows():
+    """A new resident is still a miss until its copy completes."""
+    from vllm.model_executor.layers.fused_moe.expert_pool.decode_pipeline import (
+        split_blocks,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
+        allocate_step_buffers,
+    )
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+
+    device = torch.device("cuda", 0)
+    plan = allocate_step_buffers(device, 128, 512, pair_capacity=128)
+    plan.step_map.copy_(torch.arange(128, device=device) + 1024)
+    plan.step_map[99] = 3072  # Scratch. Promoted expert 73 has an ordinary row.
+    ids = torch.tensor([0, 2, 5, 13, 21, 73, 99, -1], device=device).repeat(17, 1)
+    for misses in ([], [73, 99], [0, 2, 5, 13, 21, 73, 99]):
+        plan.gather_count.fill_(len(misses))
+        if misses:
+            plan.gather_src[: len(misses)] = torch.tensor(misses, device=device)
+        ordered, experts, total = moe_align_block_size(
+            ids, 8, 128, None, ignore_invalid_experts=True
+        )
+        n = int(total.item())
+        logical = experts[: n // 8].clone()
+        original = ordered[:n].clone().view(-1, 8)
+        pending = torch.isin(logical, plan.gather_src[: len(misses)])
+        groups = split_blocks(plan, ordered, experts, total, ids.numel(), 8)
+
+        for group, use in zip(groups, (~pending, pending), strict=True):
+            indices, physical, padded = group
+            if not use.any():
+                assert padded.item() == 0
+                continue
+            assert padded.item() == n
+            wanted = plan.step_map[logical[use].long()]
+            rows = physical[: n // 8]
+            assert torch.equal(rows[use], wanted)
+            assert torch.isin(rows, wanted).all()
+            positions = indices[:n].view(-1, 8)
+            assert torch.equal(positions[use], original[use])
+            assert torch.all(positions[~use] == ids.numel())
+
+
+def test_wide_admission_deduplicates_routes_and_clears_the_next_short_step():
+    """Changing route multiplicity must not change the frequency decision."""
+    from vllm.model_executor.layers.fused_moe.expert_pool.layer_planner import (
+        layer_step,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
+        allocate_global_tables,
+        allocate_step_buffers,
+    )
+
+    device = torch.device("cuda", 0)
+    tables = [allocate_global_tables(device, 128, [64], 128) for _ in range(2)]
+    narrow, wide = [
+        allocate_step_buffers(device, 128, width, pair_capacity=128)
+        for width in (512, 2048)
+    ]
+    for t in tables:
+        set_gate(t, True)
+    for repeats, start, moves in ((128, 80, 8), (256, 72, 8), (1, 80, 0)):
+        row = torch.arange(start, start + 8, dtype=torch.int32, device=device)
+        for t, buf, n in zip(tables, (narrow, wide), (1, repeats), strict=True):
+            ids = row.repeat(n, 1)
+            layer_step(t, 0, ids, buf, "layer-frequency")
+            assert buf.gather_count.item() == buf.promoted_count.item() == moves
+            assert torch.all(buf.routes[ids.numel() :] == -1)
+            check_global_tables(t)
+        assert torch.equal(wide.step_map, narrow.step_map)
+        assert torch.equal(tables[0].miss_count, tables[1].miss_count)
+        assert torch.equal(tables[0].row_key, tables[1].row_key)
+
+
+def test_pipelined_sum_skips_unwritten_output_lanes():
+    from vllm.model_executor.layers.fused_moe.expert_pool.decode_pipeline import (
+        sum_routes,
+    )
+
+    device = torch.device("cuda", 0)
+    rng = torch.Generator(device=device).manual_seed(5090)
+    for batch in (1, 4, 5, 8, 32, 33, 128, 256):
+        ids = torch.randint(-8, 128, (batch, 8), generator=rng, device=device)
+        ids.masked_fill_(ids < 0, -1)
+        ids[0, 0] = -1
+        if batch > 1:
+            ids[-1] = -1
+        shape = (batch, 8, 2048)
+        # Exercise addition order with a wide range of magnitudes.
+        scales = torch.randint(-26, 4, shape, generator=rng, device=device)
+        x = torch.randn(shape, generator=rng, device=device) * (2.0**scales)
+        x = x.bfloat16()
+        padding = (ids < 0).unsqueeze(-1)
+        expected = x.masked_fill(padding, 0).sum(1)
+        x.masked_fill_(padding, float("nan"))
+        actual = sum_routes(x.view(-1, 2048), ids)
+        assert torch.equal(actual, expected)

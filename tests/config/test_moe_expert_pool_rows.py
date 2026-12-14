@@ -72,3 +72,34 @@ def test_native_expert_offload_cli_and_conflicts():
             moe_expert_pool_backend="native",
             moe_expert_pool_decode_plan="plan.json",
         )
+
+
+def test_pipelined_decode_requires_layer_frequency_marlin():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--moe-expert-pool-transfer", "pipelined"])
+    assert args.moe_expert_pool_transfer == "pipelined"
+    options = dict(moe_expert_pool_rows=64, moe_expert_pool_policy="layer-frequency")
+    assert (
+        OffloadConfig(**options, moe_expert_pool_transfer="pipelined").compile_factors()
+        != OffloadConfig(
+            **options, moe_expert_pool_transfer="balanced"
+        ).compile_factors()
+    )
+    with pytest.raises(ValidationError, match="layer-frequency"):
+        OffloadConfig(moe_expert_pool_rows=64, moe_expert_pool_transfer="pipelined")
+
+
+def test_wide_decode_admission_is_an_explicit_marlin_pool_option():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    for lanes in (1024, 2048):
+        args = parser.parse_args(["--moe-expert-pool-max-decode-lanes", str(lanes)])
+        assert args.moe_expert_pool_max_decode_lanes == lanes
+    with pytest.raises(ValidationError, match="layer-frequency"):
+        OffloadConfig(moe_expert_pool_rows=64, moe_expert_pool_max_decode_lanes=1024)
+    with pytest.raises(ValidationError, match="Marlin"):
+        OffloadConfig(
+            moe_expert_pool_rows=64,
+            moe_expert_pool_backend="native",
+            moe_expert_pool_policy="layer-frequency",
+            moe_expert_pool_transfer="pipelined",
+        )

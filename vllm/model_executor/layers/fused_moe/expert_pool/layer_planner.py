@@ -29,10 +29,12 @@ def _plan(
     layer,
     pool_rows,
     logical_n,
+    blocks,
     E: tl.constexpr,
     B: tl.constexpr,
     N: tl.constexpr,
     WIDTH: tl.constexpr,
+    CAPACITY: tl.constexpr,
     FREQUENCY: tl.constexpr,
 ):
     e = tl.arange(0, B)
@@ -45,7 +47,21 @@ def _plan(
     if tl.sum(((raw != -1) & ~valid).to(tl.int32), 0):
         tl.store(error, 1)
     # Negative values are outside the histogram and contribute to no bin.
-    seen = tl.histogram(tl.where(valid, raw, -1), B) > 0
+    counts = tl.histogram(tl.where(valid, raw, -1), B)
+    seen = counts > 0
+    if blocks is not None:
+        # Small Marlin decode uses M=8. Retain logical expert order even
+        # when the assigned bank rows are sparse or change on this step.
+        ordered, block_rows, total, offsets = blocks
+        padded = ((counts + 7) // 8) * 8
+        tl.store(offsets + e, tl.cumsum(padded, 0) - padded)
+        tl.store(total, tl.sum(padded, 0))
+        tl.store(ordered + tl.arange(0, 512), active)
+    if WIDTH < CAPACITY:
+        # A short step can follow a wide graph. Keep unused routes at -1
+        # without loading, validating or histogramming inactive lanes.
+        tail = tl.arange(0, CAPACITY)
+        tl.store(routes + tail, -1, tail >= WIDTH)
     physical = tl.load(hot + e, mask=e < E, other=-1)
     hit = seen & (physical >= 0)
     miss = seen & (physical < 0)
@@ -65,13 +81,12 @@ def _plan(
         tl.store(heat + e, score, mask=gate & (e < E))
         candidate_key = (4096 - score) * B + e
         victim_key = score * B + e
-        sentinel: tl.constexpr = 2147483647
     else:
         # Timestamp ties break by expert ID, identically to the replay model.
         recency = tl.load(used + tl.maximum(physical, 0), mask=victim, other=0)
         candidate_key = e
         victim_key = recency * B + e
-        sentinel: tl.constexpr = 9223372036854775807
+    sentinel: tl.constexpr = 2147483647 if FREQUENCY else 9223372036854775807
     ck = tl.sort(tl.where(miss, candidate_key, 2147483647))
     vk = tl.sort(tl.where(victim, victim_key, sentinel))
     ci = (ck & (B - 1)).to(tl.int32)
@@ -106,13 +121,21 @@ def _plan(
     tl.debug_barrier()
     resolved = tl.load(step_map + tl.maximum(raw, 0), mask=valid, other=-1)
     tl.store(routes + lane, resolved)
+    if blocks is not None:
+        # The map barriers above also publish the offsets and padding.
+        pos = tl.atomic_add(offsets + raw, 1, mask=valid, sem="relaxed", scope="cta")
+        tl.store(ordered + pos, lane, valid)
+        tl.store(block_rows + pos // 8, resolved, valid & (pos % 8 == 0))
 
 
-def layer_step(tables, layer, ids, buffers, policy):
+def layer_step(tables, layer, ids, buffers, policy, blocks=None):
     """Plan all distinct misses together without scanning rows of other layers."""
     experts = tables.num_experts
     n = ids.numel()
-    width = buffers.routes.numel()
+    capacity = buffers.routes.numel()
+    width = capacity
+    if blocks is not None or capacity > 512:
+        width = min(capacity, triton.next_power_of_2(max(64, n)))
     distinct_bound = min(experts, n)
     if (
         not ids.is_contiguous()
@@ -122,6 +145,8 @@ def layer_step(tables, layer, ids, buffers, policy):
         raise ValueError("invalid router input for layer-local decode")
     if not 1 < experts <= 512 or policy not in ("layer-lru", "layer-frequency"):
         raise ValueError("unsupported layer-local planner configuration")
+    if blocks is not None and (experts != 128 or n > 64):
+        raise ValueError("Unexpected small decode geometry")
     base = layer * experts
     _plan[(1,)](
         ids,
@@ -145,11 +170,13 @@ def layer_step(tables, layer, ids, buffers, policy):
         buffers.step_map,
         layer,
         tables.pool_rows,
-        n if width > 128 else 0,
+        n if capacity > 128 else 0,
+        blocks,
         E=experts,
         B=triton.next_power_of_2(experts),
-        N=-1 if width > 128 else n,
+        N=-1 if capacity > 128 else n,
         WIDTH=width,
+        CAPACITY=capacity,
         FREQUENCY=policy == "layer-frequency",
         num_warps=4,
     )

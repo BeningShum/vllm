@@ -20,6 +20,9 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.expert_pool.copy import configure_copy
 from vllm.model_executor.layers.fused_moe.expert_pool.layer import PoolLayer
+from vllm.model_executor.layers.fused_moe.expert_pool.packed_prefill import (
+    PackedPrefill,
+)
 from vllm.model_executor.layers.fused_moe.expert_pool.pool import GlobalPool
 from vllm.model_executor.layers.fused_moe.expert_pool.stage import PrefillStage
 from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
@@ -175,10 +178,16 @@ def install_expert_pool(
         raise ValueError(
             f"expert pool needs at least top_k={top_k} rows per layer, got {slots}"
         )
-    # Decode lanes served by the step program: at most MAX_DECODE_LANES and
-    # at least one token; batches beyond that use the partition path.
+    # The lane cap counts router choices. Scratch rows are bounded
+    # separately by the number of distinct experts in the layer.
     lane_cap = MAX_DECODE_LANES if max_decode_lanes is None else max_decode_lanes
-    supported = (64, 128) if policy == "global-lru" else (64, 128, 256, 512)
+    supported = (64, 128) if policy == "global-lru" else (64, 128, 256, 512, 1024, 2048)
+    if lane_cap > 512 and (
+        policy != "layer-frequency" or top_k != 8 or num_experts != 128
+    ):
+        raise ValueError(
+            "Wide decode admission requires 128 experts, top-8 and layer-frequency"
+        )
     if lane_cap not in supported or lane_cap < top_k:
         raise ValueError("invalid expert pool decode-lane cap")
     if policy != "global-lru" and not 1 < num_experts <= 512:
@@ -247,13 +256,11 @@ def install_expert_pool(
     configure_copy("chunks")
     # Allocated here, before memory profiling, so the KV cache is sized
     # around the staging buffers.
-    stage = None
+    stage: PrefillStage | PackedPrefill | None = None
     if stage_min_tokens > 0:
         if prefill_layout == "partition":
             stage = PrefillStage(device, sources[0], num_experts, stage_min_tokens)
         else:
-            from .packed_prefill import PackedPrefill
-
             stage = PackedPrefill(
                 device,
                 sources[0],
@@ -263,6 +270,13 @@ def install_expert_pool(
                 prefill_layout,
                 prefill_plan,
             )
+    pipeline = None
+    if transfer_backend == "pipelined":
+        from .decode_pipeline import DecodePipeline
+
+        if policy != "layer-frequency" or top_k != 8:
+            raise ValueError("Pipelined decode requires layer-frequency and top-8")
+        pipeline = DecodePipeline(device)
     for index, ((_name, layer), src) in enumerate(zip(layers, sources)):
         method = layer.quant_method
         start = pool.offset(index)
@@ -326,6 +340,7 @@ def install_expert_pool(
             transfer_backend=transfer_backend,
             fused_check=fused_check,
             decode_choice=choice,
+            pipeline=pipeline,
         )
         layer.expert_pool_pending = False
     # Placement policy (the lab run's values): promotions on every forward,
@@ -357,6 +372,12 @@ def install_expert_pool(
         (pool.pool_bytes + pool.staging_bytes) / 2**30,
         type(layers[0][1].quant_method).__name__,
     )
+    if pipeline is not None:
+        logger.info(
+            "Pipelined Marlin decode enabled with %d route lanes and "
+            "padding-aware top-8 reduction",
+            lanes,
+        )
     if stage is not None:
         stage.layers = [layer.expert_pool_layer for _, layer in layers]
         logger.info(

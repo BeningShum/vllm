@@ -16,11 +16,14 @@ split_global / _run_marlin_chains).
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.model_executor.layers.fused_moe.expert_pool.layer_planner import layer_step
+from vllm.model_executor.layers.fused_moe.expert_pool.packed_prefill import (
+    PackedPrefill,
+)
 from vllm.model_executor.layers.fused_moe.expert_pool.pool import GlobalPool, copy_in
 from vllm.model_executor.layers.fused_moe.expert_pool.stage import PrefillStage
 from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
@@ -30,9 +33,12 @@ from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
 )
 from vllm.triton_utils import tl, triton
 
+if TYPE_CHECKING:
+    from .decode_pipeline import DecodePipeline
+
 
 @triton.jit
-def _remap_prefill_blocks(
+def _remap_blocks(
     block_ids,
     padded,
     physical,
@@ -108,11 +114,12 @@ class PoolLayer:
         top_k: int,
         activation: Any,
         apply_router_weight_on_input: bool,
-        stage: PrefillStage | None = None,
+        stage: PrefillStage | PackedPrefill | None = None,
         policy: str = "global-lru",
         transfer_backend: str = "stock",
         fused_check: bool = False,
         decode_choice=None,
+        pipeline: DecodePipeline | None = None,
     ) -> None:
         self.policy = policy
         self.index = index
@@ -143,16 +150,24 @@ class PoolLayer:
         self.stage = stage
         self.transfer_backend = transfer_backend
         self.transfer = None
-        if transfer_backend == "balanced" or getattr(stage, "mode", None) in (
-            "selective",
-            "selective-sync",
-            "calibrated",
+        self.pipeline = pipeline
+        if (
+            pipeline is not None
+            or transfer_backend == "balanced"
+            or getattr(stage, "mode", None)
+            in (
+                "selective",
+                "selective-sync",
+                "calibrated",
+            )
         ):
             from vllm.model_executor.layers.fused_moe.expert_pool.row_transfer import (
                 RowTransfer,
             )
 
             self.transfer = RowTransfer(host_views, pool.bank)
+            if pipeline is not None:
+                pipeline.check_layout(self.transfer)
         from vllm.model_executor.layers.fused_moe.expert_pool.read_only_stage import (
             ReadOnlyStage,
         )
@@ -180,6 +195,9 @@ class PoolLayer:
             return torch.empty_like(x)
         if (
             self.read_only_stage is not None
+            # Explicitly wider decode plans take precedence over the
+            # historical read-only range starting at token 65.
+            and not (512 < ids.numel() <= self.width)
             and self.read_only_stage.min_rows
             <= ids.shape[0]
             <= self.read_only_stage.max_rows
@@ -198,11 +216,19 @@ class PoolLayer:
             )
         ):
             self.decode_steps += 1
+            blocks = None
             if self.policy == "global-lru":
                 step(self.pool.tables, self.index, ids, self.buffers)
             else:
-                layer_step(self.pool.tables, self.index, ids, self.buffers, self.policy)
+                if self.pipeline is not None and lanes < 64:
+                    blocks = self.pipeline.blocks
+                layer_step(
+                    self.pool.tables, self.index, ids, self.buffers, self.policy, blocks
+                )
+            if self.pipeline is not None:
+                return self._run_pipelined(x, weights, ids, blocks)
             if self.transfer_backend == "balanced":
+                assert self.transfer is not None
                 self.transfer.gather(self.buffers)
             else:
                 copy_in(self.host, self.bank, self.buffers)
@@ -215,7 +241,7 @@ class PoolLayer:
         self.partition_steps += 1
         cold = self.host
         if self.stage is not None and self.stage.applies(x):
-            if hasattr(self.stage, "mode_for"):
+            if isinstance(self.stage, PackedPrefill):
                 mode = self.stage.mode_for(x.shape[0])
                 if mode != "direct":
                     cold = self.stage.acquire(self, mode)
@@ -258,7 +284,9 @@ class PoolLayer:
             or ids.dtype not in (torch.int32, torch.int64)
         ):
             raise ValueError("Unexpected pool routing/input shape or dtype")
-        if self.route_ok is not None and ids.numel() <= 512:
+        if self.route_ok is not None and ids.numel() <= (
+            2048 if self.pipeline else 512
+        ):
             from .route_validation import (
                 check_decode_routes,
             )
@@ -273,7 +301,59 @@ class PoolLayer:
             "finite/nonnegative",
         )
 
-    def _run_marlin(self, x, weights, ids, partitions, *, cold_only=False):
+    def _run_pipelined(self, x, weights, ids, blocks=None):
+        from ..moe_align_block_size import moe_align_block_size
+        from .decode_pipeline import split_blocks
+
+        assert self.pipeline is not None and self.transfer is not None
+        plan = self.buffers
+        self.pipeline.enqueue(self.transfer, plan)
+        tokens = x.shape[0]
+        n = ids.numel()
+        block = marlin_block_size(tokens, self.top_k, self.bank_rows, self.num_experts)
+        if blocks is not None:
+            ordered, rows, total, _ = blocks
+            groups = ((ordered[: n * block], rows[:n], total),)
+        else:
+            # All valid experts already have a physical row. Preserve
+            # logical order and translate each block just once.
+            ordered, rows, total = moe_align_block_size(
+                ids, block, self.num_experts, None, ignore_invalid_experts=True
+            )
+            if self.pipeline.split(tokens):
+                groups = split_blocks(plan, ordered, rows, total, n, block)
+            else:
+                _remap_blocks[(triton.cdiv(rows.numel(), 128),)](
+                    rows,
+                    total,
+                    plan.step_map,
+                    rows.numel(),
+                    block,
+                    self.num_experts,
+                    128,
+                )
+                groups = ((ordered, rows, total),)
+        # Both passes read the same bank and write disjoint output lanes.
+        partition = (self.bank, plan.step_map, self.bank_rows)
+        return self._run_marlin(
+            x, weights, ids, (partition,) * len(groups), decode_groups=groups
+        )
+
+    def _activate_and_wait(self, *args, **kwargs):
+        self.experts.activation(*args, **kwargs)
+        assert self.pipeline is not None
+        self.pipeline.wait_down()
+
+    def _run_marlin(
+        self,
+        x,
+        weights,
+        ids,
+        partitions,
+        *,
+        cold_only=False,
+        decode_groups=None,
+    ):
         from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
             _fused_marlin_moe,
             marlin_moe_intermediate_size,
@@ -297,11 +377,20 @@ class PoolLayer:
             ((rows_count, inner), x.dtype),
             ((rows_count, hidden), x.dtype),
         )
-        rows.zero_()
-        for tensors, expert_map, slots in partitions:
+        # The pipeline assigns every valid route to exactly one bank pass.
+        # Padding is the only unwritten output, so we can mask it at reduction.
+        mask_padding = (
+            decode_groups is not None and hidden == 2048 and x.dtype == torch.bfloat16
+        )
+        if not mask_padding:
+            rows.zero_()
+        for i, (tensors, expert_map, slots) in enumerate(partitions):
             block = marlin_block_size(tokens, top_k, slots, self.num_experts)
             routed = ids
-            if cold_only:
+            if decode_groups is not None:
+                sorted_ids, expert_ids, post_padded = decode_groups[i]
+            elif cold_only:
+                assert isinstance(self.stage, PackedPrefill)
                 sorted_ids, expert_ids, post_padded = moe_align_block_size(
                     ids,
                     block,
@@ -314,7 +403,7 @@ class PoolLayer:
                 cold_base = (
                     self.stage.starts[self.index % 2] if self.stage.fixed_slots else -1
                 )
-                _remap_prefill_blocks[(triton.cdiv(blocks, 128),)](
+                _remap_blocks[(triton.cdiv(blocks, 128),)](
                     expert_ids,
                     post_padded,
                     mapping,
@@ -342,6 +431,12 @@ class PoolLayer:
                     expert_map,
                     ignore_invalid_experts=True,
                 )
+            # Only the final pass depends on host data. A hit pass can
+            # consume both of its projections as soon as routing is ready.
+            wait = decode_groups is not None and i == len(partitions) - 1
+            if wait:
+                assert self.pipeline is not None
+                self.pipeline.wait_gate_up()
             _fused_marlin_moe(
                 hidden_states=x,
                 w1=tensors["w13_weight"],
@@ -360,7 +455,7 @@ class PoolLayer:
                 expert_ids=expert_ids,
                 num_tokens_post_padded=post_padded,
                 activation=self.activation,
-                activation_func=experts.activation,
+                activation_func=self._activate_and_wait if wait else experts.activation,
                 topk_ids=routed,
                 global_scale1=self._scale(tensors, "w13_weight_scale_2"),
                 global_scale2=self._scale(tensors, "w2_weight_scale_2"),
@@ -373,6 +468,10 @@ class PoolLayer:
                 activation_config=experts.activation_config,
             )
         # Rows already carry the router weights (second GEMM multiplies them).
+        if mask_padding:
+            from .decode_pipeline import sum_routes
+
+            return sum_routes(rows, ids)
         return torch.sum(rows.view(tokens, top_k, hidden), dim=1)
 
     @staticmethod

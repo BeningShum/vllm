@@ -64,13 +64,17 @@ distinct routed expert once per planned step. Graph capture and warm-up
 do not determine the initial serving placement.
 
 - The planner width counts tokens times top-k. Global LRU accepts 64
-  or 128 lanes. Layer-local planning also accepts 256 or 512, with one
-  staging slot per distinct expert at most. The balanced transfer kernel
-  apportions thread blocks across the six weight and scale tensors by size.
+  or 128 lanes. Layer-local planning also accepts 256 or 512. For the
+  128-expert, top-8 Marlin pool, `layer-frequency` additionally supports
+  1,024 and 2,048 lanes. Staging needs at most one row per distinct expert.
+  The balanced transfer kernel apportions thread blocks across the six
+  weight and scale tensors by size.
 - When a layer's staging area can hold every expert and its expert count
   is a power of two, the layer-local path can stage cold rows without
   changing residency. `MOE_STAGE_MIN_ROWS` and `MOE_STAGE_MAX_ROWS` set
-  the inclusive token range, defaulting to 65 through 128.
+  the inclusive token range, defaulting to 65 through 128. Explicitly
+  selecting a wider plan enables admission above 512 routes up to the
+  configured planner capacity, even within this read-only range.
 - The default `partition` prefill runs separate resident and cold work.
   `selective` assembles the next layer's complete window from GPU and
   host rows on a copy stream. `selective-sync` runs on the compute
@@ -83,6 +87,77 @@ do not determine the initial serving placement.
   reads, and `--moe-expert-pool-prefill-plan` for the `calibrated` layout.
   Their validation and schemas are in `residency.py`, `decode_dispatch.py`
   and `packed_prefill.py` under `vllm/model_executor/layers/fused_moe/expert_pool`.
+
+### Pipelined decode on a single RTX 5090
+
+For Qwen3-30B-A3B-NVFP4 with the Marlin backend, select
+`--moe-expert-pool-transfer pipelined` together with `layer-frequency`.
+
+```bash
+vllm serve "$MODEL" --moe-backend marlin --dtype bfloat16 \
+    --moe-expert-pool-rows 64 --moe-expert-pool-policy layer-frequency \
+    --moe-expert-pool-max-decode-lanes 1024 \
+    --moe-expert-pool-transfer pipelined \
+    --moe-expert-pool-fused-route-check \
+    --moe-expert-pool-prefill-layout selective \
+    --moe-expert-pool-prefill-min-tokens 512 \
+    --max-num-seqs 128 --max-num-batched-tokens 4096 --max-model-len 2176 \
+    --kv-cache-memory-bytes 15032385536 --kv-cache-dtype fp8_e4m3 \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+The GPU planner keeps one list of distinct misses. Each entry gives the
+expert to read from pinned memory and the destination row in the shared
+GPU bank. A promotion writes its new resident row. A temporary miss writes
+a staging row. Hits stay in place.
+
+1. A copy stream waits for the plan and the previous layer's last reader.
+   It gathers gate/up weights, group scales and global scales for the listed
+   rows. It records a CUDA event and starts gathering the same rows' down
+   weights and two scales.
+2. The compute stream prepares Marlin route blocks. With 1–7 token rows,
+   the planner emits the padded blocks itself from the expert histogram.
+   At larger sizes, the standard alignment runs on logical IDs and the
+   pool translates one ID per block.
+3. With 8–64 token rows, the compute stream runs both projections for
+   resident hits while the copy stream fills pending rows. The current
+   miss list identifies pending rows, including newly admitted experts.
+   The two passes keep each block at its original position, mask the other
+   pass's lanes and write disjoint outputs. An empty pass has zero blocks.
+4. The pass that needs host data waits for the gate/up event. After gate/up
+   and activation, it waits for the down transfer before reading those
+   weights. The compute stream has now joined the copy stream before
+   staging can be reused.
+5. Each valid lane now has one weighted output. The top-8 reduction
+   masks unwritten padding in the BF16 output buffer, saving a separate
+   clear before the bank passes. It combines lanes `i` and `i + 4` in
+   FP32 and accumulates those four pairs in order.
+
+The original router and Marlin GEMMs are unchanged. The pipeline targets
+the Qwen3-30B-A3B packed layout. All layers share one copy stream and
+2,820 bytes of int32 scratch for short steps. The split also needs one
+temporary list of lane indices, block IDs and a padded count. No extra
+expert rows are allocated. Prefill staging keeps its own schedule.
+
+Choose the lane cap independently of the transfer mode. The dispatch
+size includes CUDA graph padding. Routes marked `-1` receive no credit.
+The pool chooses a path by the input row count, so short prefill tails
+and mixed steps of the same size can also enter the planner.
+For ordinary top-8 decode, set `--max-num-seqs` high enough for the
+target batch size and provision KV memory separately.
+
+| Maximum lanes | Planned token rows | Placement with the default read-only bounds |
+| ---: | ---: | --- |
+| 512 | 64 | Stage misses for 65–128 rows without updating heat or residency. |
+| 1,024 | 128 | Update heat and allow promotions through 128 rows. |
+| 2,048 | 256 | Extend the same policy through 256 rows when the scheduler permits. |
+
+At full capacity, increasing the cap from 512 to 1,024 or 2,048 adds
+96 KiB or 288 KiB of int32 route storage across 48 layers, respectively.
+The 128 staging rows are shared across layers in all three cases.
+Select `balanced` and 512 lanes to restore the earlier execution and
+admission settings. See `benchmarks/expert_pool/layer_local/pipelined.md`
+for the measurements and the difference between fresh and warm placement.
 
 ## BF16 EP experiment
 

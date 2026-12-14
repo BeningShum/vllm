@@ -102,8 +102,9 @@ class OffloadConfig:
     backend's expert projections in reusable layer windows. Native layout
     always uses layer-local replacement, including for global-lru."""
 
-    moe_expert_pool_transfer: Literal["stock", "balanced"] = "stock"
-    """Sparse row transfer implementation for the expert-pool decode plan."""
+    moe_expert_pool_transfer: Literal["stock", "balanced", "pipelined"] = "stock"
+    """Sparse row transfer implementation. Pipelined Marlin decode overlaps
+    down-projection staging with gate/up computation on the same miss list."""
 
     moe_expert_pool_prefill_layout: Literal[
         "partition", "dense-dma", "selective", "selective-sync", "calibrated"
@@ -130,8 +131,10 @@ class OffloadConfig:
     moe_expert_pool_fused_route_check: bool = False
     """Fuse the existing small-batch route validity reduction on the GPU."""
 
-    moe_expert_pool_max_decode_lanes: Literal[64, 128, 256, 512] = 64
-    """Maximum router lanes served by the GPU decode planner (tokens times top-k)."""
+    moe_expert_pool_max_decode_lanes: Literal[64, 128, 256, 512, 1024, 2048] = 64
+    """Maximum router lanes served by the GPU planner (tokens times top-k).
+    Above 512, the 128-expert, top-8 layer-frequency path can admit misses
+    even within the read-only staging range."""
 
     moe_expert_pool_prefill_staging: bool = True
     """With the expert pool, large prefill steps copy each full layer into a
@@ -162,6 +165,17 @@ class OffloadConfig:
         uva_active = self.uva.cpu_offload_gb > 0
         prefetch_active = self.prefetch.offload_group_size > 0
         if self.moe_expert_pool_rows:
+            if (
+                self.moe_expert_pool_transfer == "pipelined"
+                or self.moe_expert_pool_max_decode_lanes > 512
+            ) and (
+                self.moe_expert_pool_backend == "native"
+                or self.moe_expert_pool_policy != "layer-frequency"
+            ):
+                raise ValueError(
+                    "Pipelined decode and wide admission require the "
+                    "layer-frequency Marlin pool"
+                )
             if uva_active or prefetch_active:
                 raise ValueError(
                     "Choose either expert offload or whole-parameter offload"

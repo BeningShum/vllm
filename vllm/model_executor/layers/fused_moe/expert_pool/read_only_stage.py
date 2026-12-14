@@ -63,10 +63,12 @@ class ReadOnlyStage:
             triton.next_power_of_2(n),
             num_warps=4,
         )
-        self.transfer.gather(b)
         if self.profile:
             self.calls.add_(1)
             self.copies.add_(b.gather_count.reshape(()))
+        if layer.pipeline is not None and ids.shape[0] <= 256:
+            return layer._run_pipelined(x, p, ids)
+        self.transfer.gather(b)
         return layer._run_marlin(
             x, p, ids, ((layer.bank, b.step_map, layer.bank_rows),)
         )

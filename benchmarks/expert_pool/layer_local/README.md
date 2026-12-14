@@ -5,6 +5,10 @@ native-layout extension has only been tested on CPU.
 
 ## Qwen3-30B-A3B-NVFP4 on one RTX 5090
 
+The [pipelined decode experiment](pipelined.md) isolates the effect of
+projection staging and route preparation at an equal resident and KV
+budget. The earlier comparisons below used separate KV sizing.
+
 All three methods used Marlin. Both expert pools had a budget of 3,072
 resident rows across 48 layers. Staging memory differed across methods,
 and vLLM sized the KV cache separately for each. The PR baseline used the runtime
