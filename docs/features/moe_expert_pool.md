@@ -1,79 +1,120 @@
-# MoE Expert Pool
+# MoE expert offloading
 
-An opt-in way to serve a MoE model whose expert weights do not fit in GPU
-memory: the expert weights stay in pinned host memory, and one GPU bank
-shared by all MoE layers holds a subset of expert rows that is managed on
-the device.
+`--moe-expert-pool-rows N` sets the initial resident expert budget per
+layer and rank. The default, zero, leaves offloading disabled. A layer with
+at most N local experts stays resident. The feature is independent of
+whole-parameter offload and cannot be combined with Prefetch or UVA flags.
+
+## Native kernel layouts
+
+From a build of this branch, use a local checkpoint or a model ID.
 
 ```bash
-vllm serve <model> --moe-backend marlin --moe-expert-pool-rows 258
+vllm serve "$MODEL" --moe-expert-pool-rows 16 \
+    --moe-expert-pool-backend native \
+    --moe-expert-pool-policy layer-frequency
 ```
 
-`--moe-expert-pool-rows N` (config field `OffloadConfig.moe_expert_pool_rows`,
-default `0` = off) sets how many expert rows per layer are resident at
-startup; the effective count is `min(N, E - 1)` for `E` experts per layer.
-The bank holds `layers x min(N, E - 1)` rows plus `top_k x decode tokens`
-staging rows, so its storage is `(layers x min(N, E - 1) + staging) x row
-bytes`; the planner's tables and scratch buffers are separate, small
-allocations. Rows can move between layers at run time.
+The standard vLLM `RoutedExperts` loader converts each layer with its own
+quantization method. The native path keeps the packed gate/up and down
+projections in pinned host memory. Biases and quantization metadata stay
+with the original backend. GPU memory must fit the resident rows, one
+full window per distinct projection layout and the conversion workspace.
 
-Prefill staging is enabled by default when the pool is enabled. It uses
-two full layers' worth of extra GPU memory, leaving less room for the KV
-cache. Add `--no-moe-expert-pool-prefill-staging` to disable it.
+For expert-major contiguous tensors, the planner deduplicates routes,
+protects all current hits and admits a miss only if it outranks an idle
+resident. Other misses use the window for this invocation alone. The
+kernel reads its original logical expert IDs. Layers execute in order and
+reuse the same window addresses. When routing happens inside the kernel
+or EP dispatch hides the local IDs, the worker prepares every local row.
+It copies an opaque, non-row-major projection as a whole.
 
-## How it works
+The native path uses per-layer LRU for both LRU options. It uses decayed
+hit counts for `layer-frequency`. The single-device path has no model name,
+expert-count or top-k allowlist. Models that bypass `RoutedExperts` or
+consume private weight buffers require their own integration. Use static
+weights throughout serving. Live EPLB and concurrent weight replacement
+are incompatible with shared windows.
 
-- Loading: the four per-expert tensors (gate/up and down weights and their
-  block scales) are allocated in pinned host memory instead of the GPU. The
-  loader still moves one layer at a time to the GPU for the Marlin
-  conversion and restores those tensors to pinned memory, which becomes the
-  pool's source. The small per-expert global scales stay on the device and
-  are copied into a pinned, contiguous host buffer when the pool is
-  installed.
-- Installation: after every layer has been processed, the pool allocates the
-  bank, fills each layer's initial rows and binds a Marlin consumer to the
-  bank. The placement is frozen (gate closed) during profiling and CUDA
-  graph capture and opened at the end of warm-up.
-- Decode: a device-side step program looks up each routed expert in the
-  bank, promotes misses (device LRU over all layers), copies the needed rows
-  from the host source with fixed-grid kernels, and runs Marlin on the bank
-  with logical expert alignment and a physical-row remap. No host-side
-  routing readback or cache planning sits between routing and the GEMM, so
-  the MoE layers stay inside the captured CUDA graph (`FULL_DECODE_ONLY`).
-- Wider batches (prefill): resident experts are read from the bank. Marlin
-  reads its weights once per M-block, so a non-resident expert read through
-  the host view would cross PCIe several times per step. Uncaptured prefill
-  steps of at least 512 tokens copy each full layer into a device staging
-  buffer by DMA, one layer ahead of the compute, and read non-resident rows
-  from there. Copying resident rows too avoids reading the device-managed
-  placement back to the host. Smaller wide batches read their routed rows
-  through the host view. `--no-moe-expert-pool-prefill-staging` turns staging
-  off and saves its two full-layer buffers of GPU memory.
+For two GPUs, set `--tensor-parallel-size 2 --enable-expert-parallel`.
+Use a single pipeline stage and one data replica. Other multi-GPU
+topologies are rejected when expert offloading is enabled.
 
-## Requirements and limits
+## Marlin pool
 
-- ModelOpt NVFP4 checkpoints with the Marlin MoE backend
-  (`--moe-backend marlin`). NVFP4 layers on other backends are rejected
-  when the layer is built; MoE layers with another quantization method
-  (e.g. an MTP head the checkpoint leaves in BF16) are not pooled and keep
-  their experts on the GPU. Specialized ModelOpt MoE subclasses, such as
-  MuseSpark's post-expert normalization path, are not supported.
-- Speculative decoding: the decode lanes are sized for
-  `1 + num_speculative_tokens` tokens per request. A BF16 draft MoE needs
-  its own backend, e.g. `--speculative-config '{"method": "mtp",
-  "num_speculative_tokens": 3, "moe_backend": "triton"}'`.
-- No expert, data or sequence parallelism.
-- `N` must be at least `top_k` and every MoE layer must have the same expert
-  count and top-k.
-- Each bank weight tensor must fit in 32 GiB, the range Marlin MoE indexes
-  with 32-bit offsets (e.g. 8192 rows of 4 MiB gate/up weights); a larger
-  bank is rejected at installation with the largest `N` that fits.
-- Every staged prefill step moves each full layer over PCIe once, including
-  resident rows, so staging can transfer more data when most experts are
-  resident. Larger `--max-num-batched-tokens` amortizes this transfer over
-  more tokens. Staging does not synchronize the host with the GPU.
+The default backend, `auto`, selects the shared pool for eligible
+ModelOpt NVFP4 Marlin layers. Other layers use native staging.
+Select `native` explicitly for heterogeneous Marlin layers or if the
+shared bank would exceed Marlin's 32 GiB limit per weight tensor.
 
-## Example
+```bash
+vllm serve "$MODEL" --moe-backend marlin \
+    --moe-expert-pool-rows 64 --moe-expert-pool-policy layer-frequency \
+    --moe-expert-pool-max-decode-lanes 512 \
+    --moe-expert-pool-transfer balanced \
+    --moe-expert-pool-fused-route-check \
+    --moe-expert-pool-prefill-layout selective \
+    --moe-expert-pool-prefill-min-tokens 0
+```
+
+The default `global-lru` policy lets layers evict each other's experts.
+`layer-lru` and `layer-frequency` hold the row budget of each layer
+constant. The latter decays scores by one sixteenth and credits each
+distinct routed expert once per planned step. Graph capture and warm-up
+do not determine the initial serving placement.
+
+- The planner width counts tokens times top-k. Global LRU accepts 64
+  or 128 lanes. Layer-local planning also accepts 256 or 512, with one
+  staging slot per distinct expert at most. The balanced transfer kernel
+  apportions thread blocks across the six weight and scale tensors by size.
+- When a layer's staging area can hold every expert and its expert count
+  is a power of two, the layer-local path can stage cold rows without
+  changing residency. `MOE_STAGE_MIN_ROWS` and `MOE_STAGE_MAX_ROWS` set
+  the inclusive token range, defaulting to 65 through 128.
+- The default `partition` prefill runs separate resident and cold work.
+  `selective` assembles the next layer's complete window from GPU and
+  host rows on a copy stream. `selective-sync` runs on the compute
+  stream. `dense-dma` copies all rows from the host. Packed windows reuse
+  decode staging if it fits a layer. Allow space for up to two full
+  layer buffers. Disable prefill staging with
+  `--no-moe-expert-pool-prefill-staging`.
+- Optional JSON inputs include `--moe-expert-pool-profile` for initial
+  resident IDs, `--moe-expert-pool-decode-plan` for planned versus direct
+  reads, and `--moe-expert-pool-prefill-plan` for the `calibrated` layout.
+  Their validation and schemas are in `residency.py`, `decode_dispatch.py`
+  and `packed_prefill.py` under `vllm/model_executor/layers/fused_moe/expert_pool`.
+
+## BF16 EP experiment
+
+The separate Qwen3.6 worker uses two GPUs on one Linux host. It first
+loads the full checkpoint shards and then replaces the expert weights,
+so peak startup memory exceeds steady-state residency. Use a local BF16
+safetensors checkpoint with fused gate/up and down tensors. The input to
+the placement utility is a NumPy array with one nonnegative route count
+for each layer and each of its 256 experts. To try uniform counts, save
+`np.ones((40, 256), dtype=np.int64)` for the 40-layer checkpoint. The
+measurements used a calibrated histogram.
+
+Run from the source checkout. Leave `--moe-expert-pool-rows` unset for
+this worker because it manages its own weights.
+
+```bash
+python -m examples.moe_offload_ep.layout --counts "$COUNTS" --output layout.npy
+MOE_EP_LAYOUT="$PWD/layout.npy" MOE_EP_POLICY=freq-balance \
+    PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+    vllm serve "$MODEL" --language-model-only --dtype bfloat16 \
+    --tensor-parallel-size 2 --enable-expert-parallel \
+    --moe-backend flashinfer_cutlass \
+    --worker-cls examples.moe_offload_ep.worker.Worker
+```
+
+`MOE_EP_POLICY` accepts `static-fixed`, `static-balance`, `freq-fixed`
+and `freq-balance`. Frequency admission changes residency on the home rank.
+Balancing assigns temporary cold rows to either rank after accounting for
+promotions. Wide batches freeze residency and prefetch the next layer.
+`MOE_EP_PREFILL_MIN_ROWS` defaults to the sequence limit plus one.
+
+## Original shared-pool experiment
 
 Qwen3.8-Flash-Next NVFP4 with 258 rows per layer (about a 32 GiB bank),
 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`, 4096

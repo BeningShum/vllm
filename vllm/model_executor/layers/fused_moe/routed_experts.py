@@ -230,20 +230,29 @@ class RoutedExperts(PluggableLayer):
             "global_num_experts": moe_config.num_experts,
         }
 
-        # Expert pool (offload_config.moe_expert_pool_rows > 0): the quant
-        # method allocates the per-expert tensors in pinned host memory, marks
-        # the layer pending after its weights reach their kernel layout, and
-        # expert_pool.install_expert_pool binds every pending layer to one
-        # shared bank at the model level.
-        self._moe_expert_pool_rows = (
-            get_current_vllm_config().offload_config.moe_expert_pool_rows
-        )
+        config = get_current_vllm_config()
+        requested = config.offload_config.moe_expert_pool_rows
+        # Only the Marlin path changes how the quantizer creates weights.
+        self._moe_expert_pool_rows = 0
         self.expert_pool_pending = False
         self.expert_pool_layer: Any = None
-        if self._moe_expert_pool_rows > 0:
-            self._validate_expert_pool_supported()
+        self.native_expert_rows = 0
+        self.native_expert_stage: Any = None
+        if requested:
+            from vllm.model_executor.layers.fused_moe.expert_pool.native import (
+                offload_projections,
+                use_marlin_pool,
+            )
+
+            if use_marlin_pool(self, config):
+                self._moe_expert_pool_rows = requested
+                self._validate_expert_pool_supported()
+            elif requested < self.local_num_experts:
+                self.native_expert_rows = requested
 
         self.quant_method.create_weights(layer=self, **moe_quant_params)
+        if self.native_expert_rows:
+            offload_projections(self)
 
         loader = self.shared_expert_online_loader
         if loader is not None and loader.stages_shared_experts:
@@ -1504,6 +1513,8 @@ class RoutedExperts(PluggableLayer):
         """
         assert not self.quant_method.is_monolithic
 
+        if self.native_expert_stage is not None:
+            self.native_expert_stage.prepare(topk_ids)
         # Modular kernels use pre-computed routing
         return self.quant_method.apply(
             layer=self,
@@ -1538,6 +1549,8 @@ class RoutedExperts(PluggableLayer):
         """
         assert self.quant_method.is_monolithic
 
+        if self.native_expert_stage is not None:
+            self.native_expert_stage.prepare()
         # Monolithic kernels handle routing internally
         return self.quant_method.apply_monolithic(
             layer=self,
@@ -1562,6 +1575,8 @@ class RoutedExperts(PluggableLayer):
         and activate no expert, which the kernel's own routing cannot do."""
         moe_kernel = self.quant_method.moe_kernel
         assert moe_kernel is not None and moe_kernel.supports_precomputed_routing()
+        if self.native_expert_stage is not None:
+            self.native_expert_stage.prepare(topk_ids)
         return moe_kernel.apply_monolithic_routed(
             x,
             self.w13_weight,

@@ -95,13 +95,43 @@ class OffloadConfig:
     """Parameters for prefetch offloading backend."""
 
     moe_expert_pool_rows: int = Field(default=0, ge=0)
-    """Serve MoE expert weights from a shared GPU expert pool: keep this many
-    expert rows per MoE layer resident at startup in one VRAM bank shared by
-    all MoE layers, with the rest of the experts in pinned host memory. A
-    device-side LRU planner moves rows between layers at run time without
-    host readback, so the decode MoE op stays inside CUDA graphs.
-    0 (default) keeps every expert on the GPU. Supported for the ModelOpt
-    NVFP4 Marlin MoE backend without expert/data parallelism."""
+    """Resident expert rows per layer. Zero disables expert offloading."""
+
+    moe_expert_pool_backend: Literal["auto", "native"] = "auto"
+    """Use the shared Marlin pool when compatible, or stage the native
+    backend's expert projections in reusable layer windows. Native layout
+    always uses layer-local replacement, including for global-lru."""
+
+    moe_expert_pool_transfer: Literal["stock", "balanced"] = "stock"
+    """Sparse row transfer implementation for the expert-pool decode plan."""
+
+    moe_expert_pool_prefill_layout: Literal[
+        "partition", "dense-dma", "selective", "selective-sync", "calibrated"
+    ] = "partition"
+    """Staged wide batches use two expert partitions or one packed Marlin window."""
+
+    moe_expert_pool_prefill_min_tokens: int = Field(default=512, ge=0)
+    """Prefill staging threshold in tokens. Zero uses the router geometry."""
+
+    moe_expert_pool_prefill_plan: str | None = None
+    """Device- and layout-matched prefill plan from the development benchmark."""
+
+    moe_expert_pool_profile: str | None = None
+    """Optional per-layer placement under the configured row budget."""
+
+    moe_expert_pool_policy: Literal["global-lru", "layer-lru", "layer-frequency"] = (
+        "global-lru"
+    )
+    """Decode placement policy. Layer-local policies keep fixed per-layer capacity."""
+
+    moe_expert_pool_decode_plan: str | None = None
+    """Optional measured crossover between wide planned and direct expert reads."""
+
+    moe_expert_pool_fused_route_check: bool = False
+    """Fuse the existing small-batch route validity reduction on the GPU."""
+
+    moe_expert_pool_max_decode_lanes: Literal[64, 128, 256, 512] = 64
+    """Maximum router lanes served by the GPU decode planner (tokens times top-k)."""
 
     moe_expert_pool_prefill_staging: bool = True
     """With the expert pool, large prefill steps copy each full layer into a
@@ -131,6 +161,22 @@ class OffloadConfig:
         # Warn if both backends have non-default values
         uva_active = self.uva.cpu_offload_gb > 0
         prefetch_active = self.prefetch.offload_group_size > 0
+        if self.moe_expert_pool_rows:
+            if uva_active or prefetch_active:
+                raise ValueError(
+                    "Choose either expert offload or whole-parameter offload"
+                )
+            if self.moe_expert_pool_backend == "native" and (
+                self.moe_expert_pool_profile
+                or self.moe_expert_pool_prefill_plan
+                or self.moe_expert_pool_decode_plan
+            ):
+                raise ValueError("Calibrated plans require the Marlin expert pool")
+            if (
+                self.moe_expert_pool_prefill_layout == "calibrated"
+                and not self.moe_expert_pool_prefill_plan
+            ):
+                raise ValueError("Calibrated prefill requires a prefill plan")
         if self.offload_backend == "uva" and prefetch_active:
             warnings.warn(
                 "Prefetch offload fields are set but offload_backend='uva'. "

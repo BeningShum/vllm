@@ -48,3 +48,27 @@ def test_prefill_staging_is_on_by_default_and_can_be_disabled():
     args = parser.parse_args(["--no-moe-expert-pool-prefill-staging"])
     assert not args.moe_expert_pool_prefill_staging
     assert OffloadConfig().moe_expert_pool_prefill_staging
+
+
+def test_native_expert_offload_cli_and_conflicts():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--moe-expert-pool-rows",
+            "4",
+            "--moe-expert-pool-backend",
+            "native",
+            "--moe-expert-pool-policy",
+            "layer-frequency",
+        ]
+    )
+    assert args.moe_expert_pool_backend == "native"
+    assert args.moe_expert_pool_policy == "layer-frequency"
+    with pytest.raises(ValidationError, match="whole-parameter"):
+        OffloadConfig(moe_expert_pool_rows=4, uva={"cpu_offload_gb": 2})
+    with pytest.raises(ValidationError, match="Calibrated"):
+        OffloadConfig(
+            moe_expert_pool_rows=4,
+            moe_expert_pool_backend="native",
+            moe_expert_pool_decode_plan="plan.json",
+        )

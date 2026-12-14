@@ -611,6 +611,24 @@ class EngineArgs:
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
     offload_params: set[str] = get_field(PrefetchOffloadConfig, "offload_params")
     moe_expert_pool_rows: int = OffloadConfig.moe_expert_pool_rows
+    moe_expert_pool_backend: str = OffloadConfig.moe_expert_pool_backend
+    moe_expert_pool_transfer: str = OffloadConfig.moe_expert_pool_transfer
+    moe_expert_pool_prefill_layout: str = OffloadConfig.moe_expert_pool_prefill_layout
+    moe_expert_pool_prefill_min_tokens: int = (
+        OffloadConfig.moe_expert_pool_prefill_min_tokens
+    )
+    moe_expert_pool_prefill_plan: str | None = (
+        OffloadConfig.moe_expert_pool_prefill_plan
+    )
+    moe_expert_pool_profile: str | None = OffloadConfig.moe_expert_pool_profile
+    moe_expert_pool_policy: str = OffloadConfig.moe_expert_pool_policy
+    moe_expert_pool_decode_plan: str | None = OffloadConfig.moe_expert_pool_decode_plan
+    moe_expert_pool_fused_route_check: bool = (
+        OffloadConfig.moe_expert_pool_fused_route_check
+    )
+    moe_expert_pool_max_decode_lanes: int = (
+        OffloadConfig.moe_expert_pool_max_decode_lanes
+    )
     moe_expert_pool_prefill_staging: bool = (
         OffloadConfig.moe_expert_pool_prefill_staging
     )
@@ -1518,6 +1536,42 @@ class EngineArgs:
         )
         offload_group.add_argument(
             "--moe-expert-pool-rows", **offload_kwargs["moe_expert_pool_rows"]
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-backend", **offload_kwargs["moe_expert_pool_backend"]
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-transfer", **offload_kwargs["moe_expert_pool_transfer"]
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-prefill-layout",
+            **offload_kwargs["moe_expert_pool_prefill_layout"],
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-prefill-min-tokens",
+            **offload_kwargs["moe_expert_pool_prefill_min_tokens"],
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-prefill-plan",
+            **offload_kwargs["moe_expert_pool_prefill_plan"],
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-profile", **offload_kwargs["moe_expert_pool_profile"]
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-policy", **offload_kwargs["moe_expert_pool_policy"]
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-decode-plan",
+            **offload_kwargs["moe_expert_pool_decode_plan"],
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-fused-route-check",
+            **offload_kwargs["moe_expert_pool_fused_route_check"],
+        )
+        offload_group.add_argument(
+            "--moe-expert-pool-max-decode-lanes",
+            **offload_kwargs["moe_expert_pool_max_decode_lanes"],
         )
         offload_group.add_argument(
             "--moe-expert-pool-prefill-staging",
@@ -2935,6 +2989,16 @@ class EngineArgs:
                 offload_params=self.offload_params,
             ),
             moe_expert_pool_rows=self.moe_expert_pool_rows,
+            moe_expert_pool_backend=self.moe_expert_pool_backend,
+            moe_expert_pool_transfer=self.moe_expert_pool_transfer,
+            moe_expert_pool_prefill_layout=self.moe_expert_pool_prefill_layout,
+            moe_expert_pool_prefill_min_tokens=self.moe_expert_pool_prefill_min_tokens,
+            moe_expert_pool_prefill_plan=self.moe_expert_pool_prefill_plan,
+            moe_expert_pool_profile=self.moe_expert_pool_profile,
+            moe_expert_pool_policy=self.moe_expert_pool_policy,
+            moe_expert_pool_decode_plan=self.moe_expert_pool_decode_plan,
+            moe_expert_pool_fused_route_check=self.moe_expert_pool_fused_route_check,
+            moe_expert_pool_max_decode_lanes=self.moe_expert_pool_max_decode_lanes,
             moe_expert_pool_prefill_staging=self.moe_expert_pool_prefill_staging,
         )
 

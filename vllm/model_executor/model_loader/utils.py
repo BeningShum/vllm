@@ -162,6 +162,8 @@ def process_weights_after_loading(
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it
 
+    native_windows: dict[tuple, torch.Tensor] = {}
+    native_stages = []
     for name, module in model.named_modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
@@ -205,14 +207,31 @@ def process_weights_after_loading(
             # narrows replicated (disable_tp) weights at the correct offset.
             if hasattr(module, "update_param_tp_status"):
                 module.update_param_tp_status()
+            if rows := getattr(module, "native_expert_rows", 0):
+                from vllm.model_executor.layers.fused_moe.expert_pool.native import (
+                    NativeStage,
+                )
+
+                cfg = get_current_vllm_config()
+                module.native_expert_stage = NativeStage(
+                    module,
+                    native_windows,
+                    target_device,
+                    rows,
+                    cfg.offload_config.moe_expert_pool_policy,
+                    module.moe_config.moe_parallel_config.use_ep,
+                )
+                native_stages.append(module.native_expert_stage)
             # Repacking transients above can leave large amounts of memory in
             # the caching allocator, which starves the OS on UMA devices.
             release_device_memory_under_pressure(target_device)
 
+    if native_stages:
+        model.native_expert_stages = native_stages
+
     # Expert pool (moe_expert_pool_rows > 0): one shared bank for all MoE
     # layers, bound after every layer's tensors are in their final layout.
     from vllm.model_executor.layers.fused_moe.expert_pool.install import (
-        PREFILL_STAGE_MIN_TOKENS,
         install_expert_pool,
         pool_layers,
     )
@@ -229,8 +248,17 @@ def process_weights_after_loading(
                 if scheduler_config is not None
                 else 1
             ),
+            transfer_backend=vllm_config.offload_config.moe_expert_pool_transfer,
+            prefill_layout=vllm_config.offload_config.moe_expert_pool_prefill_layout,
+            prefill_plan=vllm_config.offload_config.moe_expert_pool_prefill_plan,
+            profile_path=vllm_config.offload_config.moe_expert_pool_profile,
+            model_identifier=vllm_config.model_config.model,
+            policy=vllm_config.offload_config.moe_expert_pool_policy,
+            decode_plan=vllm_config.offload_config.moe_expert_pool_decode_plan,
+            fused_check=vllm_config.offload_config.moe_expert_pool_fused_route_check,
+            max_decode_lanes=vllm_config.offload_config.moe_expert_pool_max_decode_lanes,
             stage_min_tokens=(
-                PREFILL_STAGE_MIN_TOKENS
+                (vllm_config.offload_config.moe_expert_pool_prefill_min_tokens or -1)
                 if vllm_config.offload_config.moe_expert_pool_prefill_staging
                 else 0
             ),

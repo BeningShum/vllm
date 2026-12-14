@@ -11,6 +11,7 @@ consumer (Marlin) to the bank.
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -140,6 +141,15 @@ def install_expert_pool(
     device: torch.device,
     max_decode_tokens: int = 1,
     stage_min_tokens: int = 0,
+    policy: str = "global-lru",
+    max_decode_lanes: int | None = None,
+    fused_check: bool = False,
+    decode_plan: str | None = None,
+    transfer_backend: str = "stock",
+    prefill_layout: str = "partition",
+    prefill_plan: str | None = None,
+    profile_path: str | None = None,
+    model_identifier: str = "",
 ) -> GlobalPool | None:
     """Allocate the shared bank and bind every pending pool layer to it.
     With stage_min_tokens > 0, partition steps of at least that many tokens
@@ -167,9 +177,18 @@ def install_expert_pool(
         )
     # Decode lanes served by the step program: at most MAX_DECODE_LANES and
     # at least one token; batches beyond that use the partition path.
-    decode_tokens = max(1, min(max_decode_tokens, MAX_DECODE_LANES // top_k))
-    staging = top_k * decode_tokens
-    width = _next_power_of_two(staging)
+    lane_cap = MAX_DECODE_LANES if max_decode_lanes is None else max_decode_lanes
+    supported = (64, 128) if policy == "global-lru" else (64, 128, 256, 512)
+    if lane_cap not in supported or lane_cap < top_k:
+        raise ValueError("invalid expert pool decode-lane cap")
+    if policy != "global-lru" and not 1 < num_experts <= 512:
+        raise ValueError("layer-local policies support 2 to 512 experts per layer")
+    decode_tokens = max(1, min(max_decode_tokens, lane_cap // top_k))
+    lanes = top_k * decode_tokens
+    width = _next_power_of_two(lanes)
+    # One physical row per distinct expert. Route indices are cheap and can be wider.
+    staging = lanes if policy == "global-lru" else min(lanes, num_experts)
+    pairs = width if policy == "global-lru" else min(width, num_experts)
     sources = [_sources(name, layer) for name, layer in layers]
     for name, src in zip((n for n, _ in layers), sources):
         for tensor_name in TENSORS:
@@ -180,22 +199,87 @@ def install_expert_pool(
                 raise RuntimeError(
                     f"{name}.{tensor_name}: layer rows differ from {first_name}"
                 )
-    _check_bank_size(sources[0], slots, len(layers), staging)
-    pool = GlobalPool(device, sources[0], [slots] * len(layers), staging)
+    cold_only_prefill = (
+        os.getenv("MOE_COLD_ONLY_PREFILL") == "1"
+        and prefill_layout in ("selective", "selective-sync", "calibrated")
+        and stage_min_tokens != 0
+    )
+    if cold_only_prefill and staging != num_experts:
+        raise ValueError(
+            "shared prefill windows require one expert layer of decode scratch"
+        )
+    prefill_extra = num_experts if cold_only_prefill else 0
+    _check_bank_size(sources[0], slots, len(layers), staging + prefill_extra)
+    ids_by_layer = None
+    quotas = [slots] * len(layers)
+    if profile_path:
+        from vllm.model_executor.layers.fused_moe.expert_pool.residency import (
+            initialize_tables,
+            load_layout,
+        )
+
+        if policy == "global-lru":
+            raise ValueError(
+                "a per-layer profile requires a layer-local placement policy"
+            )
+        ids_by_layer = load_layout(
+            profile_path, model_identifier, len(layers), num_experts, top_k, slots
+        )
+        quotas = [len(ids) for ids in ids_by_layer]
+    pool = GlobalPool(device, sources[0], quotas, staging, prefill_extra)
+    if ids_by_layer is not None:
+        initialize_tables(pool, ids_by_layer)
+    if stage_min_tokens < 0:
+        stage_min_tokens = max(
+            decode_tokens + 1, 8 * ((num_experts + top_k - 1) // top_k)
+        )
+    choice = None
+    if decode_plan:
+        from vllm.model_executor.layers.fused_moe.expert_pool.decode_dispatch import (
+            decode_mask,
+        )
+
+        if policy == "global-lru":
+            raise ValueError("decode crossover requires the layer-local expert planner")
+        choice = decode_mask(
+            decode_plan, device, pool, num_experts, top_k, decode_tokens
+        )
     configure_copy("chunks")
     # Allocated here, before memory profiling, so the KV cache is sized
     # around the staging buffers.
-    stage = (
-        PrefillStage(device, sources[0], num_experts, stage_min_tokens)
-        if stage_min_tokens > 0
-        else None
-    )
+    stage = None
+    if stage_min_tokens > 0:
+        if prefill_layout == "partition":
+            stage = PrefillStage(device, sources[0], num_experts, stage_min_tokens)
+        else:
+            from .packed_prefill import PackedPrefill
+
+            stage = PackedPrefill(
+                device,
+                sources[0],
+                pool,
+                num_experts,
+                stage_min_tokens,
+                prefill_layout,
+                prefill_plan,
+            )
     for index, ((_name, layer), src) in enumerate(zip(layers, sources)):
         method = layer.quant_method
         start = pool.offset(index)
+        quota = quotas[index]
+        selected = (
+            torch.tensor(ids_by_layer[index], dtype=torch.long, device="cpu")
+            if ids_by_layer is not None
+            else None
+        )
         for tensor_name in TENSORS:
-            pool.bank[tensor_name][start : start + slots].copy_(
-                src[tensor_name][:slots], non_blocking=True
+            initial = (
+                src[tensor_name][:quota]
+                if selected is None
+                else src[tensor_name].index_select(0, selected)
+            )
+            pool.bank[tensor_name][start : start + quota].copy_(
+                initial, non_blocking=True
             )
         host_views = {
             tensor_name: get_accelerator_view_from_cpu_tensor(t)
@@ -225,10 +309,12 @@ def install_expert_pool(
         layer.expert_pool_layer = PoolLayer(
             index=index,
             pool=pool,
-            slots=slots,
+            slots=quota,
             sources=src,
             host_views=host_views,
-            buffers=allocate_step_buffers(device, num_experts, width),
+            buffers=allocate_step_buffers(
+                device, num_experts, width, pair_capacity=pairs
+            ),
             experts=kernel.fused_experts,
             marlin_workspace=marlin_make_workspace_new(device, 4),
             num_experts=num_experts,
@@ -236,6 +322,10 @@ def install_expert_pool(
             activation=layer.activation,
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             stage=stage,
+            policy=policy,
+            transfer_backend=transfer_backend,
+            fused_check=fused_check,
+            decode_choice=choice,
         )
         layer.expert_pool_pending = False
     # Placement policy (the lab run's values): promotions on every forward,
@@ -255,7 +345,8 @@ def install_expert_pool(
     model.expert_pool_sources = sources
     logger.info(
         "Expert pool installed: %d layers, %d/%d rows per layer resident, "
-        "%d staging rows (%d decode tokens x top_k %d; wider batches take the "
+        "%d distinct-row staging slots (planner handles %d decode tokens x top_k %d, "
+        "wider batches take the "
         "partition path), bank %.1f GiB (%s)",
         len(layers),
         slots,
@@ -269,8 +360,8 @@ def install_expert_pool(
     if stage is not None:
         stage.layers = [layer.expert_pool_layer for _, layer in layers]
         logger.info(
-            "Expert pool prefill staging: partition steps with >= %d tokens "
-            "read non-resident rows from two prefetched device buffers (%.2f GiB)",
+            "Expert pool prefill layout=%s min_tokens=%d additional_buffers=%.2f GiB",
+            prefill_layout,
             stage_min_tokens,
             stage.bytes / 2**30,
         )
@@ -292,6 +383,8 @@ def open_pool_gate(model: torch.nn.Module, sample_rows: int = 4) -> None:
         set_gate,
     )
 
+    for stage in getattr(model, "native_expert_stages", ()):
+        stage.reset()
     pool = getattr(model, "expert_pool", None)
     if pool is None:
         return

@@ -140,19 +140,20 @@ def allocate_global_tables(device, num_experts, slots_per_layer, staging):
     )
 
 
-def allocate_step_buffers(device, num_experts, width=PLAN_WIDTH):
+def allocate_step_buffers(device, num_experts, width=PLAN_WIDTH, *, pair_capacity=None):
     import torch
 
     def ints(n):
         return torch.zeros(n, dtype=torch.int32, device=device)
 
+    pairs = width if pair_capacity is None else pair_capacity
     return StepBuffers(
-        gather_src=ints(width),
-        gather_dst=ints(width),
+        gather_src=ints(pairs),
+        gather_dst=ints(pairs),
         gather_count=ints(1),
         routes=torch.full((width,), -1, dtype=torch.int32, device=device),
-        staged_expert=ints(width),
-        staged_row=ints(width),
+        staged_expert=ints(pairs),
+        staged_row=ints(pairs),
         staged_count=ints(1),
         promoted_count=ints(1),
         step_map=torch.full((num_experts,), -1, dtype=torch.int32, device=device),

@@ -18,7 +18,7 @@ from vllm.model_executor.layers.fused_moe.expert_pool.tables import (
 class GlobalPool:
     """The shared bank, its staging views, the tables, and the layer offsets."""
 
-    def __init__(self, device, sources, slots_per_layer, staging):
+    def __init__(self, device, sources, slots_per_layer, staging, prefill_extra=0):
         # `sources`: one layer's six tensors in the bank's final layout; only
         # shapes/dtypes are read here (rows are filled by the layers).
         import torch
@@ -32,12 +32,20 @@ class GlobalPool:
         self.offsets = [0]
         for slots in self.slots_per_layer[:-1]:
             self.offsets.append(self.offsets[-1] + slots)
-        self.bank = {
+        storage = {
             name: torch.zeros(
-                (self.rows, *source.shape[1:]), dtype=source.dtype, device=device
+                (self.rows + prefill_extra, *source.shape[1:]),
+                dtype=source.dtype,
+                device=device,
             )
             for name, source in sources.items()
         }
+        self.prefill_bank = storage if prefill_extra else None
+        self.bank = (
+            {name: tensor[: self.rows] for name, tensor in storage.items()}
+            if prefill_extra
+            else storage
+        )
         self.staging = {
             name: tensor[self.tables.pool_rows :] for name, tensor in self.bank.items()
         }

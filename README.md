@@ -1,4 +1,6 @@
 <!-- markdownlint-disable MD001 MD041 -->
+> **MoE expert offloading** · [Qwen3 and Qwen3.6 benchmark results](benchmarks/expert_pool/layer_local/README.md) · [Usage](docs/features/moe_expert_pool.md) · [Base PR #56177](https://github.com/vllm-project/vllm/pull/56177)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">
