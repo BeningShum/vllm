@@ -1,5 +1,5 @@
 <!-- markdownlint-disable MD001 MD041 -->
-> **MoE expert offloading** · [Qwen3 and Qwen3.6 benchmark results](benchmarks/expert_pool/layer_local/README.md) · [Usage](docs/features/moe_expert_pool.md) · [Base PR #56177](https://github.com/vllm-project/vllm/pull/56177)
+> **MoE expert offloading** · [Qwen3 and Qwen3.6 benchmarks](benchmarks/expert_pool/layer_local/README.md) · [ShareGPT replay](benchmarks/expert_pool/layer_local/README.md#sharegpt-http-replay) · [Usage](docs/features/moe_expert_pool.md) · [Base PR #56177](https://github.com/vllm-project/vllm/pull/56177)
 
 <p align="center">
   <picture>

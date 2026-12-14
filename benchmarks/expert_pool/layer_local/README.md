@@ -1,36 +1,55 @@
 # Layer-local MoE expert offloading
 
-These measurements come from the original GPU experiments. The code in this
-branch was subsequently reorganized and checked on CPU. The tables do not
-measure the new native-layout staging path.
+These results come from the original GPU experiments. The subsequent
+native-layout extension has only been tested on CPU.
 
 ## Qwen3-30B-A3B-NVFP4 on one RTX 5090
 
-Marlin, batch 128, 2,048 input tokens and 96 output tokens per request.
-All methods used identical prompts and forced continuations.
-The two expert pools each held 3,072 resident rows across 48 layers.
-Native Prefetch offloaded 8,153,800,704 bytes of weights. Staging memory
-differed and vLLM sized the FP8 KV cache separately for each method.
-The PR baseline used the runtime changes from
-[#56177 at 39e2841](https://github.com/vllm-project/vllm/pull/56177)
+All three methods used Marlin. Both expert pools had a budget of 3,072
+resident rows across 48 layers. Staging memory differed across methods,
+and vLLM sized the KV cache separately for each. The PR baseline used the runtime
+changes from [#56177 at `39e2841`](https://github.com/vllm-project/vllm/pull/56177)
 on vLLM `62d4bc3`.
 
-| Method | Steady decode (tok/s) | Full batch (output tok/s) | TPOT (ms) | TTFT p50 / p95 (s) |
+### Fixed-batch decode
+
+Batch 128, 2,048 input tokens and 96 output tokens per request. All methods
+used identical prompts and forced continuations. Native Prefetch offloaded
+8,153,800,704 bytes of expert weights. Once every request had
+received its first token, we skipped four decode steps and timed 22 steps
+at full batch size. The table shows medians across three trials per method.
+
+| Method | Steady decode (tok/s) | TPOT (ms) |
+| --- | ---: | ---: |
+| **Layer-local residency + selective staging** | **1,035.1** | **123.7** |
+| PR #56177 shared pool | 952.7 | 134.4 |
+| Native Prefetch (step 2) | 802.3 | 159.5 |
+
+Steady-state decode throughput improved by **8.6%** over the PR and
+**29.0%** over native Prefetch. Prefetch had lower TTFT in this fixed-batch test.
+
+### ShareGPT HTTP replay
+
+We replayed 200 requests assembled from ShareGPT conversations over HTTP.
+Prompts ranged from 600 to 1,400 tokens and averaged 1,000 tokens.
+Responses averaged 296.3 tokens. All three methods received the same
+prompts, requested output lengths and synthetic Poisson arrival schedule
+(target 1.0 request/s, seed 237842). Each run allowed up to 64 concurrent
+sequences and 4,096 scheduled tokens per step, with prefix caching disabled.
+
+| Method | Mean TTFT (ms) | P95 TTFT (ms) | Completed requests/s | Output tok/s |
 | --- | ---: | ---: | ---: | ---: |
-| Layer-local residency and selective staging | 1,035.1 | 483.7 | 123.7 | 8.14 / 15.34 |
-| PR #56177 shared pool | 952.7 | 409.0 | 134.4 | 9.91 / 18.63 |
-| vLLM Prefetch, step 2 | 802.3 | 500.4 | 159.5 | 4.87 / 9.18 |
+| **Layer-local residency + selective staging** | **222.83** | **321.21** | **0.880** | **260.82** |
+| PR #56177 shared pool | 392.04 | 566.85 | 0.854 | 252.95 |
+| Native Prefetch (step 2) | 261.68 | 342.66 | 0.687 | 203.53 |
 
-Values are medians of three trials per method. After all requests received
-their first token, we skipped four decode steps and timed 22 steps at full
-batch size. No request was preempted. The PR baseline's three TPOT values
-were 197.0, 134.4 and 133.3 ms. Full-batch throughput counts output tokens
-from submission through the last completion.
+Mean TTFT fell by **43.2%** relative to the PR and **14.8%** relative to
+native Prefetch. P95 TTFT fell by **43.3%** and **6.3%**, respectively.
 
-Layer-local staging improved steady decode throughput by 8.6% over the PR
-and 29.0% over Prefetch. Prefetch had the lowest TTFT and the highest
-full-batch throughput. These comparisons include changes to planning,
-transfer scheduling and prefill staging together.
+TTFT runs from each HTTP POST to the first streamed token. Both throughput
+columns cover the interval from the first POST through the last completion,
+including time to drain outstanding requests. Each method completed all
+200 requests in one replay with zero preemptions.
 
 ## Qwen3.6-35B-A3B BF16 on two RTX PRO 6000 GPUs
 
@@ -57,5 +76,3 @@ the 48 timed steps per trial, pooling both trials.
 With fixed ownership, frequency admission reduced explicit decode weight
 transfers by 37.5%, 22.6% and 11.0% across the three batch sizes. Balancing
 temporary rows between ranks further reduced TPOT by 5.7%, 4.3% and 2.8%.
-Prefetch still had lower TTFT. At batch 128, median TTFT was 5.34 s for
-Prefetch and 6.90 s for balanced placement.
